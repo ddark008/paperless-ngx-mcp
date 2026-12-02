@@ -70,6 +70,29 @@ go install github.com/freeformz/paperless-ngx-mcp@latest
 
 Generate an API token in Paperless-ngx under **Settings > Administration > Auth Tokens**.
 
+### macOS client certificate from Keychain
+
+On macOS, build with cgo and set `PAPERLESS_CLIENT_IDENTITY` to an ECDSA certificate's
+common name or SHA-256 fingerprint in Keychain. Set `PAPERLESS_URL` to the
+HTTPS origin. Go's TLS client signs through the macOS Security framework.
+The private key stays in Keychain. This mode sends the leaf client certificate
+and rejects cross-origin redirects. When macOS asks to approve use of the
+private key, **Always Allow** grants persistent access to that executable.
+
+The Paperless API token is still supplied in `PAPERLESS_TOKEN`. Load it from
+your local secret store before launch. Keep tool access scoped to your use case.
+
+`paperless-ngx-mcp check` validates authentication without printing account
+details. `paperless-ngx-mcp archive DOCUMENT_ID` writes the archived file to
+stdout for local processing. Both use the same authentication as the MCP.
+
+Set `PAPERLESS_MCP_LOCAL_ARCHIVE=1` to expose upload, task status, metadata
+lookups and a limited workflow editor. The editor allows only assignments of
+tags, correspondents, document types and custom fields. It checks submitted
+and stored actions. Uploads require read access to enabled workflows and are
+blocked if a workflow that can apply to an API upload uses an action outside
+the same set of metadata assignments.
+
 ### CLI Flags
 
 | Flag | Default | Description |

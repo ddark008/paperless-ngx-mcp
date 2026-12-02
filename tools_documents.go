@@ -352,6 +352,11 @@ func handleDocumentUpload(client *Client) server.ToolHandlerFunc {
 		if cf != "" {
 			fields.Set("custom_fields", cf)
 		}
+		if client.localArchive {
+			if err := checkLocalUploadWorkflows(ctx, client); err != nil {
+				return errResult(err.Error()), nil
+			}
+		}
 
 		path := "/api/documents/post_document/"
 		resp, err := client.PostMultipart(ctx, path, fields, filePath)

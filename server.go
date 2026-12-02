@@ -1,6 +1,8 @@
 package main
 
 import (
+	"slices"
+
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -33,10 +35,24 @@ func NewServer(client *Client, dl *Downloader) *server.MCPServer {
 	registerWorkflowTools(srv, client)
 	registerSystemTools(srv, client)
 
+	if client != nil && client.localArchive {
+		for name := range srv.ListTools() {
+			if !slices.Contains(localArchiveTools, name) {
+				srv.DeleteTools(name)
+			}
+		}
+	}
+
 	// Reads each tool's schema at call time, so registration order doesn't matter.
 	srv.Use(dropNullArgs(srv))
 
 	return srv
+}
+
+var localArchiveTools = []string{
+	"document_upload", "task_get", "task_wait",
+	"tag_list", "document_type_list", "correspondent_list", "custom_field_list",
+	"workflow_list", "workflow_get", "workflow_create", "workflow_update",
 }
 
 const serverInstructions = `Paperless-ngx MCP server — manage documents and metadata via AI agents. Requires Paperless-ngx 3.5.0 or newer (REST API v10).

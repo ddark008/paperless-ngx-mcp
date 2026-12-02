@@ -33,7 +33,7 @@ func registerWorkflowTools(srv *server.MCPServer, client *Client) {
 	srv.AddTool(mcp.NewTool("workflow_get",
 		mcp.WithDescription("Get workflow details, with its triggers and actions."),
 		withNumber("id", mcp.Description("Workflow ID"), mcp.Required()),
-	), handleGetByID(client, "/api/workflows/%d/"))
+	), handleWorkflowGet(client))
 
 	srv.AddTool(typedWorkflowTool("workflow_create",
 		"Create a workflow with its triggers and actions. "+workflowNestedNote+" paperless-ngx also checks: a consumption (type 1) trigger needs filter_filename, filter_path or filter_mailrule; a remote_ocr (7) action needs a consumption trigger; an apply_ai_suggestions (8) action needs a trigger other than consumption. Triggers that leave out sources get consume_folder, api_upload and mail_fetch.",
@@ -190,6 +190,11 @@ func handleWorkflowWrite(client *Client, def, method, pathFmt string, isWorkflow
 		if problems := ws.validateWorkflowInput(def, body); len(problems) > 0 {
 			return errResult("invalid arguments:\n" + strings.Join(problems, "\n")), nil
 		}
+		if client.localArchive {
+			if err := checkLocalWorkflowActions(body["actions"], false); err != nil {
+				return errResult(err.Error()), nil
+			}
+		}
 		fillDefaultSources(body, def)
 
 		if isWorkflowUpdate {
@@ -243,13 +248,24 @@ func fillDefaultSources(body map[string]any, def string) {
 func checkNestedIDs(ctx context.Context, client *Client, path string, body map[string]any) *mcp.CallToolResult {
 	triggers, _ := body["triggers"].([]any)
 	actions, _ := body["actions"].([]any)
-	if !anyNestedID(triggers, actions) {
+	if !client.localArchive && !anyNestedID(triggers, actions) {
 		return nil
 	}
 	resp, err := client.Get(ctx, path, nil)
 	raw, errRes := doRequestBody(resp, err, "GET", path)
 	if errRes != nil {
 		return errRes
+	}
+	if client.localArchive {
+		var saved struct {
+			Actions []any
+		}
+		if err := json.Unmarshal(raw, &saved); err != nil || saved.Actions == nil {
+			return errResult("couldn't read stored workflow actions")
+		}
+		if err := checkLocalWorkflowActions(saved.Actions, true); err != nil {
+			return errResult("stored workflow: " + err.Error())
+		}
 	}
 	var current struct {
 		Triggers []struct {
@@ -312,6 +328,98 @@ func checkNestedIDs(ctx context.Context, client *Client, path string, body map[s
 		return errResult("invalid arguments:\n" + strings.Join(problems, "\n"))
 	}
 	return nil
+}
+
+func checkLocalWorkflowActions(value any, stored bool) error {
+	if value == nil {
+		return nil
+	}
+	actions, ok := value.([]any)
+	if !ok {
+		return fmt.Errorf("local archive expects an array of workflow actions")
+	}
+	for _, item := range actions {
+		action, ok := item.(map[string]any)
+		actionType := action["type"]
+		// Paperless defaults a new action without a type to assignment.
+		if !ok || (fmt.Sprint(actionType) != "1" && (stored || actionType != nil)) {
+			return fmt.Errorf("local archive allows only assignment workflow actions")
+		}
+		for field, value := range action {
+			switch field {
+			case "id", "type", "assign_tags", "assign_correspondent", "assign_document_type", "assign_custom_fields", "assign_custom_fields_values":
+				continue
+			}
+			if stored && emptyStoredWorkflowField(value) {
+				continue
+			}
+			return fmt.Errorf("local archive disallows workflow action field %s", field)
+		}
+	}
+	return nil
+}
+
+func emptyStoredWorkflowField(value any) bool {
+	switch value := value.(type) {
+	case nil:
+		return true
+	case bool:
+		return !value
+	case string:
+		return value == ""
+	case []any:
+		return len(value) == 0
+	case map[string]any:
+		return len(value) == 0
+	default:
+		return false
+	}
+}
+
+func checkLocalUploadWorkflows(ctx context.Context, client *Client) error {
+	const path = "/api/workflows/"
+	type trigger struct {
+		Type    int
+		Sources []int
+	}
+	params := url.Values{"enabled": {"true"}, "page_size": {"100"}}
+	for page := 1; ; page++ {
+		params.Set("page", strconv.Itoa(page))
+		response, err := client.Get(ctx, path, params)
+		raw, errRes := doRequestBody(response, err, "GET", path)
+		if errRes != nil {
+			return fmt.Errorf("local archive upload requires read access to enabled workflows")
+		}
+		var workflowPage struct {
+			Next    *string
+			Results []struct {
+				ID       int
+				Triggers []trigger
+				Actions  []any
+			}
+		}
+		if err := json.Unmarshal(raw, &workflowPage); err != nil || workflowPage.Results == nil {
+			return fmt.Errorf("couldn't check enabled workflows before upload")
+		}
+		for _, workflow := range workflowPage.Results {
+			if workflow.Triggers == nil || workflow.Actions == nil {
+				return fmt.Errorf("couldn't check workflow %d before upload", workflow.ID)
+			}
+			canRun := slices.ContainsFunc(workflow.Triggers, func(t trigger) bool {
+				// Manual triggers don't run on import. Only consumption triggers use sources (2 is API).
+				return t.Type != 5 && (t.Type != 1 || len(t.Sources) == 0 || slices.Contains(t.Sources, 2))
+			})
+			if !canRun {
+				continue
+			}
+			if err := checkLocalWorkflowActions(workflow.Actions, true); err != nil {
+				return fmt.Errorf("local archive upload blocked by automatic workflow %d: %w", workflow.ID, err)
+			}
+		}
+		if workflowPage.Next == nil {
+			return nil
+		}
+	}
 }
 
 func anyNestedID(lists ...[]any) bool {
@@ -378,7 +486,47 @@ func handleWorkflowList(client *Client) server.ToolHandlerFunc {
 		}
 		path := "/api/workflows/"
 		resp, err := client.Get(ctx, path, params)
-		return doRequest(resp, err, "GET", path)
+		return readWorkflowResponse(client, resp, err, path)
+	}
+}
+
+func handleWorkflowGet(client *Client) server.ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		id, errRes := getRequiredInt(request, "id")
+		if errRes != nil {
+			return errRes, nil
+		}
+		path := fmt.Sprintf("/api/workflows/%d/", id)
+		resp, err := client.Get(ctx, path, nil)
+		return readWorkflowResponse(client, resp, err, path)
+	}
+}
+
+func readWorkflowResponse(client *Client, resp *httpResponse, err error, path string) (*mcp.CallToolResult, error) {
+	if client.localArchive {
+		return doRequestJSON(resp, err, "GET", path, func(value any) any {
+			workflow, _ := value.(map[string]any)
+			if results, ok := workflow["results"].([]any); ok {
+				for _, entry := range results {
+					workflow, _ := entry.(map[string]any)
+					redactWorkflowSecrets(workflow)
+				}
+			} else {
+				redactWorkflowSecrets(workflow)
+			}
+			return value
+		})
+	}
+	return doRequest(resp, err, "GET", path)
+}
+
+func redactWorkflowSecrets(workflow map[string]any) {
+	actions, _ := workflow["actions"].([]any)
+	for _, entry := range actions {
+		action, _ := entry.(map[string]any)
+		delete(action, "webhook")
+		delete(action, "email")
+		delete(action, "passwords")
 	}
 }
 

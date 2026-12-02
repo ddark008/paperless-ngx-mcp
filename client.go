@@ -30,6 +30,7 @@ type Client struct {
 	longHTTPClient *http.Client
 	aiTimeout      time.Duration
 	cache          *Cache
+	localArchive   bool
 }
 
 // defaultAITimeout bounds an AI request when PAPERLESS_MCP_AI_TIMEOUT is unset:

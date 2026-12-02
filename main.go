@@ -35,7 +35,7 @@ func rootCmd() *cobra.Command {
 		Long:  "paperless-ngx-mcp is an MCP server that exposes the Paperless-ngx REST API as MCP tools for AI agents.",
 	}
 	cmd.Version = version
-	cmd.AddCommand(mcpCmd())
+	cmd.AddCommand(mcpCmd(), checkCmd(), archiveCmd())
 	return cmd
 }
 
@@ -53,15 +53,11 @@ func mcpCmd() *cobra.Command {
 			// not with the errors from here on, whose messages say what went wrong.
 			cmd.SilenceUsage = true
 
-			baseURL := os.Getenv("PAPERLESS_URL")
-			if baseURL == "" {
-				return fmt.Errorf("PAPERLESS_URL environment variable is required")
+			client, closeClient, err := clientFromEnv()
+			if err != nil {
+				return err
 			}
-
-			token := os.Getenv("PAPERLESS_TOKEN")
-			if token == "" {
-				return fmt.Errorf("PAPERLESS_TOKEN environment variable is required")
-			}
+			defer closeClient()
 
 			// Install signal handling before the temp download dir exists, so the
 			// deferred removal below runs on every exit path the process can catch.
@@ -88,7 +84,6 @@ func mcpCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			client := NewClient(baseURL, token)
 			client.SetAITimeout(aiTimeout)
 			srv := NewServer(client, dl)
 			// Tool calls that wait for a task hold a worker for up to the wait
